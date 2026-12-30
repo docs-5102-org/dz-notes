@@ -1,0 +1,334 @@
+---
+title: Linux 无头服务器部署 sing-box 客户端
+subTitle: 官方软件包安装、节点配置与按应用代理
+description: 在 Ubuntu、Debian 等无图形界面的 Linux 服务器上使用 sing-box 官方内核连接已有 VMess 或 VLESS 节点，并通过 Mixed 入站提供本地 SOCKS5 和 HTTP 代理。
+category:
+  - 网络安全
+tags:
+  - 代理
+  - sing-box
+  - v2ray
+---
+
+# Linux 无头服务器部署 sing-box 客户端
+
+## 一、使用背景与工作原理
+
+假设已经在远程 VPS 上部署了 Xray、V2Ray 或 sing-box 服务端，现在需要在另一台没有桌面环境的 Linux 服务器上使用已有节点，让指定的命令行工具、后端程序或其他支持代理的应用通过该节点访问网络。
+
+此前已经整理了 [Xray Core 客户端部署](./linux-deploy-vray) 和 [V2Ray Core 客户端部署](./linux-deploy-v2ray-core) 两种方式。sing-box 同样具有客户端和服务端能力，而且官方提供 Linux 软件包、systemd 服务，以及可以在同一端口同时接收 HTTP 和 SOCKS5 请求的 Mixed 入站。对于本场景，它是另一种简洁的选择。
+
+像 sing-box-yg、ArgoSBX 等第三方脚本主要面向服务端部署和客户端配置生成。若远程节点已经存在，不需要在客户端服务器重新搭建节点，也不需要额外安装 frp、服务端面板、Cloudflare 隧道或第三方整合脚本。
+
+```text
+Linux 应用
+    ↓ HTTP / SOCKS5 (127.0.0.1:1080)
+sing-box 客户端
+    ↓ VMess / VLESS 等已有节点协议
+远程代理服务端
+    ↓
+目标服务
+```
+
+本教程不启用 TUN、透明代理、自动系统代理或路由表修改。只有主动使用本地代理的应用才经过 sing-box，其他程序及 SSH 管理连接仍使用原有网络。请确保节点与网络访问均获授权。
+
+### 三种客户端方案比较
+
+| 项目 | Xray Core | V2Ray Core | sing-box |
+| --- | --- | --- | --- |
+| 本地代理 | SOCKS、HTTP 入站 | SOCKS、HTTP 入站 | Mixed 同端口支持 HTTP 和 SOCKS5 |
+| Linux 安装 | 官方 Xray-install 脚本 | V2Fly 官方安装脚本 | 官方包仓库或发布包 |
+| 配置格式 | JSON，Xray 自有字段 | JSON，传统 V4 或新版格式 | JSON，sing-box 自有字段 |
+| 多节点管理 | 路由、负载均衡等 | 路由、负载均衡等 | selector、urltest 等 |
+| 适用建议 | Xray 特有扩展或已有 Xray 配置 | V2Fly 环境或已有 V2Ray 配置 | 常见协议节点、多协议客户端、简洁本地代理 |
+
+协议名称相同不等于所有扩展都兼容。若已有节点使用特定 VLESS 加密、XHTTP 或其他内核独有传输，先核对所安装版本的官方支持范围；不要仅凭协议名直接转换。
+
+## 二、安装 sing-box
+
+下面以 Ubuntu/Debian 和 systemd 为例，配置 sing-box 官方 APT 软件源，便于后续升级。优先使用官方软件包，不必执行第三方服务端一键脚本。
+
+```bash
+sudo apt update
+sudo apt install -y curl ca-certificates
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://packages.sagernet.org/gpg.key -o /etc/apt/keyrings/sagernet.asc
+sudo chmod 0644 /etc/apt/keyrings/sagernet.asc
+sudo tee /etc/apt/sources.list.d/sagernet.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://packages.sagernet.org/deb/
+Suites: *
+Components: *
+Signed-By: /etc/apt/keyrings/sagernet.asc
+EOF
+sudo apt update
+sudo apt install sing-box
+sing-box version
+```
+
+其他 Linux 发行版或离线安装方式见 [官方安装文档](https://sing-box.sagernet.org/en/docs/installation/package-manager/)。如无法直接下载，在可信环境下载 [官方发布包](https://github.com/SagerNet/sing-box/releases) 并校验后传输，按发行版与 CPU 架构选择相应安装包。
+
+| 用途 | 官方软件包常见路径 |
+| --- | --- |
+| 可执行文件 | /usr/bin/sing-box |
+| 配置目录 | /etc/sing-box/ |
+| 主配置文件 | /etc/sing-box/config.json |
+| 状态目录 | /var/lib/sing-box/ |
+| 服务名称 | sing-box.service |
+
+注：官方服务通常以 `-C /etc/sing-box` 参数读取配置目录内的 JSON 文件。实际安装后运行 `systemctl cat sing-box` 核对，避免重复加载配置。已有服务不要直接覆盖正在使用的配置。
+
+## 三、配置本地代理和远程节点
+
+以下以 1.14 系列配置格式为基准，编写与前两篇相同的 VMess + WebSocket + TLS 节点示例。节点域名、UUID、WebSocket 路径均为虚构占位值，请在自己的服务器上替换，勿把有效节点凭据提交到公开仓库。
+
+先备份已有配置；备份同样可能包含敏感信息，应存放在配置加载目录之外。
+
+```bash
+sudo systemctl cat sing-box
+sudo ls -la /etc/sing-box/
+sudo cp -a /etc/sing-box/config.json /root/sing-box-config.backup.json
+sudoedit /etc/sing-box/config.json
+```
+
+若是全新安装且无原 config.json，可跳过备份步骤。若原目录已有其他 JSON 文件，先识别其用途，切勿覆盖其他在用实例。
+
+### 1. VMess + WebSocket + TLS 完整示例
+
+```json
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "local",
+        "tag": "local-dns"
+      }
+    ],
+    "final": "local-dns"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "local-proxy",
+      "listen": "127.0.0.1",
+      "listen_port": 1080,
+      "set_system_proxy": false
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "vmess",
+      "tag": "remote-proxy",
+      "server": "node.example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000001",
+      "security": "auto",
+      "alter_id": 0,
+      "tls": {
+        "enabled": true,
+        "server_name": "node.example.com",
+        "insecure": false
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/example-ws",
+        "headers": {
+          "Host": "node.example.com"
+        }
+      }
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "local-dns",
+    "final": "remote-proxy"
+  }
+}
+```
+
+配置项说明：
+
+- mixed：同一个本地端口同时处理 HTTP、SOCKS5 等代理请求，无需另开 1087。
+- listen、listen_port：指定本地监听地址和端口；仅监听 127.0.0.1，避免公网访问。
+- server、server_port、uuid：已有远端节点的连接参数。VMess 的 alter_id 为 0 时使用 AEAD。
+- tls：远端 TLS 设置，server_name 用于证书校验，不要设置 insecure 为 true 来规避证书错误。
+- transport：WebSocket 传输参数；path、Host 与 server_name 必须根据已有节点实际设置填写，它们不一定相同。
+- route.final：指定通过本地 Mixed 入站的请求默认使用哪个出站。它不改变 Linux 系统默认路由。
+- dns 与 default_domain_resolver：使用本地解析器解析远端节点域名，避免依赖旧版 DNS 出站规则或过时字段。HTTP 代理、socks5h 传入的目标域名和节点地址的 DNS 解析不是同一回事。
+
+### 2. VLESS + WebSocket + TLS 示例
+
+若已部署的是普通 VLESS + WebSocket + TLS 节点，保留上面 log、dns、inbounds 和 route，把 outbounds 数组里的对象替换为以下对象。注意 tag 保持一致：
+
+```json
+{
+  "type": "vless",
+  "tag": "remote-proxy",
+  "server": "node.example.com",
+  "server_port": 443,
+  "uuid": "00000000-0000-4000-8000-000000000001",
+  "tls": {
+    "enabled": true,
+    "server_name": "node.example.com",
+    "insecure": false
+  },
+  "transport": {
+    "type": "ws",
+    "path": "/example-ws",
+    "headers": {
+      "Host": "node.example.com"
+    }
+  }
+}
+```
+
+这是普通 VLESS WS + TLS 示例，不适用于所有 VLESS 节点。诸如 REALITY + Vision 的节点，应根据对应版本官方文档和已有节点的实际参数配置，不能直接把 WS 示例当作通用模板。
+
+如果希望管理多个节点，可以在 outbounds 中添加多个具有不同 tag 的节点，并使用官方 [selector](https://sing-box.sagernet.org/en/docs/configuration/outbound/selector/) 或 [urltest](https://sing-box.sagernet.org/en/docs/configuration/outbound/urltest/)；按实际用途明确 route.final。不需要多节点时，保持单一出站，便于排查。
+
+确保配置文件只允许管理员及实际服务账户读取。用 `systemctl show -p User -p Group sing-box` 核对服务账户；根据实际账户设置最小权限，不要全员可读写。
+
+## 四、校验配置与管理服务
+
+```bash
+# 校验单文件
+sudo sing-box check -c /etc/sing-box/config.json
+# 官方服务读取整个配置目录时，也校验实际加载的目录
+sudo sing-box -D /var/lib/sing-box -C /etc/sing-box check
+
+# 通过后才启动或重启服务
+sudo systemctl enable sing-box
+sudo systemctl restart sing-box
+systemctl status sing-box --no-pager
+sudo ss -ltnp | grep ':1080'
+sudo journalctl -u sing-box -n 50 --no-pager
+```
+
+如果服务实际使用其他路径或用户，调整校验参数与文件权限。配置校验通过只说明配置可加载，不代表远端节点或网络一定可用。确认监听结果为 127.0.0.1:1080 后再执行连通测试。
+
+## 五、测试连接和按应用使用代理
+
+```bash
+# 直连出口基线
+curl --noproxy '*' --connect-timeout 10 https://ipinfo.io/ip
+
+# SOCKS5 入口（让代理处理目标域名）
+curl --noproxy '' --proxy socks5h://127.0.0.1:1080 --connect-timeout 10 https://ipinfo.io/ip
+
+# HTTP 入口，同一个端口
+curl --noproxy '' --proxy http://127.0.0.1:1080 --connect-timeout 10 https://ipinfo.io/ip
+```
+
+只有请求成功且结果符合预期出口，才能证明节点的实际链路可用。公网 IP 相同并不必然意味着代理失败，也要考虑服务限流。
+
+### 1. 仅为单个命令设置代理（推荐）
+
+```bash
+http_proxy=http://127.0.0.1:1080 https_proxy=http://127.0.0.1:1080 curl https://example.com
+```
+
+若确实要为当前 Shell 会话设置代理：
+
+```bash
+export http_proxy=http://127.0.0.1:1080
+export https_proxy=http://127.0.0.1:1080
+export no_proxy=localhost,127.0.0.1,::1
+
+# 若之前没有设置这些变量，可用以下命令清理；否则恢复原值
+unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+```
+
+指定程序使用代理即可，不必将代理变量无条件写入 .bashrc，也不要将 Mixed 代理开放到公网。
+
+### 2. 为特定应用设置代理
+
+Python Requests：
+
+```python
+import requests
+
+proxies = {
+    "http": "http://127.0.0.1:1080",
+    "https": "http://127.0.0.1:1080"
+}
+response = requests.get("https://example.com", proxies=proxies, timeout=10)
+response.raise_for_status()
+print(response.status_code)
+```
+
+Node.js（需安装 axios 与 socks-proxy-agent）：
+
+```javascript
+const axios = require("axios");
+const { SocksProxyAgent } = require("socks-proxy-agent");
+const agent = new SocksProxyAgent("socks5h://127.0.0.1:1080");
+axios.get("https://example.com", {
+  httpAgent: agent, httpsAgent: agent, proxy: false, timeout: 10000
+}).then(res => console.log(res.status)).catch(console.error);
+```
+
+Git 单次请求，不修改全局配置：
+
+```bash
+git -c http.proxy=http://127.0.0.1:1080 ls-remote https://github.com/SagerNet/sing-box.git HEAD
+```
+
+## 六、常见故障与排查
+
+| 现象 | 检查方法 |
+| --- | --- |
+| 服务启动失败 | 使用 sing-box check，并查看 journal 日志及加载目录 |
+| 本地端口不可用 | ss 检查监听范围、端口占用及服务状态 |
+| 本地端口通，但远端连接失败 | 核对节点地址、端口、UUID、协议及实际传输参数 |
+| TLS 证书错误 | 检查实际域名、CA 与时间，不关闭证书验证 |
+| 节点域名无法解析 | 检查系统 DNS、local-dns 和 default_domain_resolver |
+| 部分程序不使用代理 | 检查程序是否支持环境变量或自身代理设置、no_proxy 排除项 |
+| 与 Xray/V2Ray 并行 | 将其中一套本地端口改为 2080 等未占用端口 |
+
+本教程不需要开放公网防火墙端口。不要将无认证 Mixed 代理绑定到 0.0.0.0；多用户服务器也应考虑回环地址可被其他本地账户访问的边界。故障排查时不要随意关闭防火墙或修改系统路由。
+
+## 七、维护、停用与卸载
+
+通过官方 APT 软件源安装的实例可使用包管理器维护：
+
+```bash
+# 查看安装版本
+sing-box version
+# 暂停使用，保留配置
+sudo systemctl disable --now sing-box
+# 恢复运行
+sudo systemctl enable --now sing-box
+
+# 检查可升级版本
+sudo apt update
+apt-cache policy sing-box
+```
+
+升级前备份配置，阅读版本变更与 [迁移指南](https://sing-box.sagernet.org/en/docs/migration/)，尤其注意 DNS 和路由等配置弃用规则。升级后重新执行配置校验和连通测试。
+
+确需删除 APT 安装的 sing-box，可先停用服务，再执行：
+
+```bash
+sudo systemctl disable --now sing-box
+sudo apt remove sing-box
+```
+
+remove 通常保留包管理器记录的配置。若确需彻底清理，先核对实例依赖、备份配置和状态，才考虑 purge；手工创建的文件需单独确认。其他安装方式使用对应的卸载流程，不要盲目删除系统目录或依赖。
+
+## 八、相关资料
+
+- [sing-box 官方仓库](https://github.com/SagerNet/sing-box)
+- [Linux 安装与服务管理](https://sing-box.sagernet.org/en/docs/installation/package-manager/)
+- [配置概览](https://sing-box.sagernet.org/en/docs/configuration/)
+- [Mixed 入站](https://sing-box.sagernet.org/en/docs/configuration/inbound/mixed/)
+- [VMess 出站](https://sing-box.sagernet.org/en/docs/configuration/outbound/vmess/)
+- [VLESS 出站](https://sing-box.sagernet.org/en/docs/configuration/outbound/vless/)
+- [传输配置](https://sing-box.sagernet.org/en/docs/configuration/shared/v2ray-transport/)
+- [DNS 本地解析](https://sing-box.sagernet.org/en/docs/configuration/dns/server/local/)
+- [Linux 无头服务器部署 Xray Core 客户端](./linux-deploy-vray)
+- [Linux 无头服务器部署 V2Ray Core 客户端](./linux-deploy-v2ray-core)
+
+本文根据官方文档和官方 v1.14.12 服务单元进行静态核对。示例使用虚构节点，JSON 结构已检查，但未在服务器安装或连接真实远端节点。
