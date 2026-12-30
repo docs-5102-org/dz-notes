@@ -1,0 +1,239 @@
+---
+title: Linux 无头服务器部署 V2Ray Core 客户端
+subTitle: 命令行安装、节点配置与按应用代理
+description: 在 Ubuntu、Debian 等无图形界面的 Linux 服务器上部署 V2Ray Core，连接已有远程节点，并通过本地 SOCKS5 或 HTTP 代理为指定应用提供网络访问。
+category:
+  - 网络安全
+tags:
+  - 代理
+  - v2ray
+---
+
+# Linux 无头服务器部署 V2Ray Core 客户端
+
+本文适用于已经拥有合法远程代理节点、希望在另一台 Linux 服务器上使用该节点的场景。V2Ray Core 由 V2Fly 社区维护，既可作为服务端，也可作为客户端。Xray Core 源自 V2Ray Core，但两个项目已经独立发展。
+
+本文仅部署客户端，不搭建远程服务，不修改系统路由，不要求图形界面。
+
+## 一、工作原理
+
+```text
+Linux 应用 → 127.0.0.1:1080 (SOCKS5) / :1087 (HTTP)
+           → V2Ray Core → 已有远程节点 → 目标服务
+```
+
+只有显式使用本地代理的应用才会经过 V2Ray Core，其他程序仍使用原有网络。SOCKS5 和 HTTP 是本地应用的接入协议，不代表远端节点也使用相同协议。
+
+以下以已有 VMess + WebSocket + TLS 节点为例。示例地址、UUID 和路径均为虚构占位值；不要把真实节点信息提交到仓库。
+
+## 二、安装 V2Ray Core
+
+以使用 systemd 的 Ubuntu/Debian 为例。先下载 V2Fly 官方脚本，阅读确认后执行。
+
+```bash
+sudo apt update
+sudo apt install -y curl ca-certificates
+curl -fL https://raw.githubusercontent.com/v2fly/fhs-install-v2ray/master/install-release.sh -o install-release.sh
+less install-release.sh
+sudo bash install-release.sh
+v2ray version
+```
+
+如目标服务器不能直接访问 GitHub，可在可信环境从 [官方 Releases](https://github.com/v2fly/v2ray-core/releases) 下载适合 CPU 架构的压缩包，核对官方摘要或签名后传到服务器，再使用官方脚本的本地安装选项：
+
+```bash
+sudo bash install-release.sh --local ./v2ray-linux-64.zip
+```
+
+不要硬编码未经验证的第三方镜像。已有安装先备份配置再升级。
+
+| 用途 | 官方脚本默认路径 |
+| --- | --- |
+| 可执行文件 | `/usr/local/bin/v2ray` |
+| 配置文件 | `/usr/local/etc/v2ray/config.json` |
+| 地理数据 | `/usr/local/share/v2ray/` |
+| 服务单元 | `/etc/systemd/system/v2ray.service` |
+| 日志目录 | `/var/log/v2ray/` |
+
+其他安装方式路径可能不同，以 `systemctl cat v2ray` 所示的启动参数为准。
+
+## 三、配置本地代理和远程节点
+
+先备份配置（备份也含有敏感节点信息），再编辑：
+
+```bash
+sudo cp -a /usr/local/etc/v2ray/config.json /root/v2ray-config.backup.json
+sudoedit /usr/local/etc/v2ray/config.json
+```
+
+V2Ray v5 仍可加载传统 v4 JSON 配置。本例采用该格式，与官方脚本默认的 config.json 一致。不要直接混用新版 Xray 简写或 V2Ray 的 jsonv5 格式。
+
+```json
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1", "port": 1080,
+      "protocol": "socks", "settings": { "auth": "noauth", "udp": false }
+    },
+    {
+      "listen": "127.0.0.1", "port": 1087,
+      "protocol": "http", "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "vmess",
+      "settings": {
+        "vnext": [{
+          "address": "node.example.com", "port": 443,
+          "users": [{
+            "id": "00000000-0000-4000-8000-000000000001",
+            "alterId": 0, "security": "auto"
+          }]
+        }]
+      },
+      "streamSettings": {
+        "network": "ws", "security": "tls",
+        "tlsSettings": { "serverName": "node.example.com", "allowInsecure": false },
+        "wsSettings": { "path": "/example-ws", "headers": { "Host": "node.example.com" } }
+      }
+    }
+  ]
+}
+```
+
+- `inbounds`：本地接入端口，仅绑定回环地址，不启用 UDP、透明代理或 TUN。
+- `outbounds`：已有远程节点，替换地址、端口与用户 ID。`alterId: 0` 使用 VMess AEAD；`security: auto` 是协议内部加密方式，不是 TLS 开关。
+- `streamSettings`：实际传输方式，WS 路径、HTTP Host、TLS serverName 必须与已有节点实际设置匹配，不一定相同。
+- 保持 TLS 证书验证，勿通过关闭验证来解决连接错误。
+- 配置文件只允许管理员及服务运行账户读取；用 `systemctl show -p User -p Group v2ray` 核对实际账户。不要设置全员可读写权限。
+
+多个远程节点需要分别映射本地端口时，定义多个入站和出站，使用入站标签与路由规则匹配。不要把 Xray 的新版配置直接复制至 V2Ray。
+
+## 四、校验配置与管理服务
+
+```bash
+sudo v2ray test -format json -c /usr/local/etc/v2ray/config.json
+# 通过后启动或重启
+sudo systemctl enable v2ray
+sudo systemctl restart v2ray
+systemctl status v2ray --no-pager
+sudo ss -ltnp | grep -E ':(1080|1087)\b'
+sudo journalctl -u v2ray -n 50 --no-pager
+```
+
+校验成功只证明配置可加载，不代表真实远程节点已连接。监听结果应为 127.0.0.1:1080 与 127.0.0.1:1087。默认从 journal 查看日志；若配置单独日志文件，确认服务运行账户具备写入权限。
+
+## 五、测试连接和按应用使用代理
+
+```bash
+# 对比直连与两个本地代理入口
+curl --noproxy '*' --connect-timeout 10 https://ipinfo.io/ip
+curl --noproxy '' --proxy socks5h://127.0.0.1:1080 --connect-timeout 10 https://ipinfo.io/ip
+curl --noproxy '' --proxy http://127.0.0.1:1087 --connect-timeout 10 https://ipinfo.io/ip
+```
+
+代理请求成功且结果符合预期出口，才能说明实际连通。出口 IP 相同不一定代表未经过代理。curl 的 socks5h 会将目标域名交给代理处理。
+
+### 1. 单个命令使用代理（推荐）
+
+```bash
+http_proxy=http://127.0.0.1:1087 https_proxy=http://127.0.0.1:1087 curl https://example.com
+```
+
+若需要在当前 Shell 会话中设置：
+
+```bash
+export http_proxy=http://127.0.0.1:1087
+export https_proxy=http://127.0.0.1:1087
+export no_proxy=localhost,127.0.0.1,::1
+# 若此前变量为空，可用下列命令取消；否则恢复原值
+unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+```
+
+环境变量只对支持它们的程序有效，不建议无条件写入 .bashrc 或 .zshrc。HTTPS 请求使用本地 HTTP 代理时，通常通过 CONNECT 建立隧道，代理地址仍写 http://。
+
+### 2. 指定程序独立配置
+
+Python Requests：
+
+```python
+import requests
+
+proxies = {
+    "http": "http://127.0.0.1:1087",
+    "https": "http://127.0.0.1:1087"
+}
+r = requests.get("https://example.com", proxies=proxies, timeout=10)
+r.raise_for_status()
+print(r.status_code)
+```
+
+Node.js（需安装 axios 与 socks-proxy-agent）：
+
+```javascript
+const axios = require("axios");
+const { SocksProxyAgent } = require("socks-proxy-agent");
+const agent = new SocksProxyAgent("socks5h://127.0.0.1:1080");
+axios.get("https://example.com", {
+  httpAgent: agent, httpsAgent: agent, proxy: false, timeout: 10000
+}).then(res => console.log(res.status)).catch(console.error);
+```
+
+Git 单次请求：
+
+```bash
+git -c http.proxy=http://127.0.0.1:1087 ls-remote https://github.com/v2fly/v2ray-core.git HEAD
+```
+
+### 3. Proxychains（可选）
+
+Proxychains 仅影响通过它启动的兼容程序，主要拦截动态链接程序的 TCP 连接，不是全系统代理，也不适用于任意应用。优先选择应用自带代理设置。详见 [Proxychains-NG](https://github.com/rofl0r/proxychains-ng)。
+
+## 六、常见故障与排查
+
+| 表现 | 检查方法 |
+| --- | --- |
+| 服务启动失败 | 先用 v2ray test 验证，再查看 journal |
+| 无法连接本地端口 | 用 ss 检查监听地址、端口冲突和进程 |
+| 本地端口可连接但远端请求失败 | 核对已有节点地址、端口、协议、UUID、传输方式和 WS 路径 |
+| TLS 报错 | 检查证书域名、系统 CA 和时间，不关闭证书校验 |
+| VMess 认证失败 | 核对 UUID、alterId，使用 timedatectl status 检查系统时钟 |
+| 部分命令不走代理 | 核对应用代理支持、NO_PROXY/no_proxy、命令行参数 |
+
+回环端口不需要开放公网防火墙或云安全组。不要把无认证代理绑定到公网。多用户主机还需要考虑其他本地用户对回环端口的访问。
+
+## 七、维护、停用与卸载
+
+```bash
+# 检查更新
+sudo bash install-release.sh --check
+# 暂停使用，保留配置
+sudo systemctl disable --now v2ray
+# 重新启用
+sudo systemctl enable --now v2ray
+```
+
+升级前备份配置并核对发行说明，升级后校验配置和连通性。默认通过 journal 管理日志；不需要为了普通客户端部署盲目调整全局系统参数。
+
+使用官方脚本安装的实例，可在停用服务后卸载程序和服务：
+
+```bash
+sudo systemctl disable --now v2ray
+sudo bash install-release.sh --remove
+```
+
+官方脚本保留配置和日志，确认不再需要且没有其他实例依赖之后，才手动清理这些目录。无需卸载其他应用可能使用的 curl、unzip 等依赖。V2Ray v5 不再需要独立的 v2ctl 命令。
+
+## 八、相关资料
+
+- [V2Ray Core 官方项目](https://github.com/v2fly/v2ray-core)
+- [V2Fly 官方安装脚本](https://github.com/v2fly/fhs-install-v2ray)
+- [V2Fly 命令行参考](https://www.v2fly.org/en_US/guide/command.html)
+- [VMess 配置](https://www.v2fly.org/config/protocols/vmess.html)
+- [WebSocket 配置](https://www.v2fly.org/config/transport/websocket.html)
+- [TLS 与传输配置](https://www.v2fly.org/config/transport.html)
+- [Linux 无头服务器部署 Xray Core 客户端](./linux-deploy-vray)
+
+本文按当前官方文档和安装脚本核对，示例使用虚构节点，未连接真实远端服务。若与 Xray Core 并行运行，需要更换其中一套的本地代理端口（例如 2080、2087）。
